@@ -565,7 +565,7 @@ export default function App() {
           <h2 className="login-title">Inicio de sesión</h2>
           <form onSubmit={handleLogin} className="login-form">
             <label className="login-label">Usuario
-              <input className="cell-input login-input" value={loginForm.username} onChange={e=>setLoginForm(f=>({...f,username:e.target.value}))} autoComplete="username" autoFocus placeholder="ej: admin o pv1" />
+              <input className="cell-input login-input" value={loginForm.username} onChange={e=>setLoginForm(f=>({...f,username:e.target.value}))} autoComplete="username" autoFocus />
             </label>
             <label className="login-label">Contraseña
               <input className="cell-input login-input" type="password" value={loginForm.password} onChange={e=>setLoginForm(f=>({...f,password:e.target.value}))} autoComplete="current-password" />
