@@ -1,1 +1,4 @@
-Add-Content -Path .gitignore -Value "`nnode_modules/`n.env`ndist/"
+node_modules/
+.env
+dist/
+.env.example
