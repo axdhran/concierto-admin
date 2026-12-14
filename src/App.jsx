@@ -595,7 +595,7 @@ export default function App() {
       <header className="topbar no-print">
         <div>
           <div className="title">{config.titulo || 'SISTEMA MAESTRO DE CONTROL DE ENTRADAS'}</div>
-          <div className="subtitle">{config.subtitulo || ''} {savingMsg ? `· ${savingMsg}` : ''}</div>
+          
         </div>
         <div className="topbar-actions">
           <div className="user-badge">
@@ -892,7 +892,7 @@ export default function App() {
                       <td className="num money">${formatMoney(t.precio_unitario)}</td>
                       <td className="mono">{t.token_qr}</td>
                       <td><span className={`pill pill-${(t.estado_venta||'').toLowerCase()}`}>{t.estado_venta}</span></td>
-                      <td>{(t.estado_venta === 'Asignado' || t.estado_venta === 'En_Bodega') ? (<button className="btn btn-sold" onClick={()=>markSoldByPOS(t.folio)}>Marcar vendido</button>) : t.estado_venta === 'Vendido' ? (<span className="muted">Vendido âœ“</span>) : (<span className="muted">Anulado</span>)}</td>
+                      <td>{(t.estado_venta === 'Asignado' || t.estado_venta === 'En_Bodega') ? (<button className="btn btn-sold" onClick={()=>markSoldByPOS(t.folio)}>Marcar vendido</button>) : t.estado_venta === 'Vendido' ? (<span className="muted">Vendido“</span>) : (<span className="muted">Anulado</span>)}</td>
                     </tr>
                   ))}
                   {filteredMyTickets.length === 0 && (<tr><td colSpan="6" className="muted center" style={{padding:'18px'}}>No hay boletos para mostrar.</td></tr>)}
@@ -938,7 +938,7 @@ export default function App() {
         </main>
       )}
 
-      <footer className="footer no-print"><span>Datos sincronizados con Supabase (multi-dispositivo).</span><span>Sesión: {profile.username || emailToUsername(session.user?.email)} ({roleLabel(profile.role)})</span></footer>
+      <footer className="footer no-print"><span>Datos sincronizados con Supabase - CONCIERTO IFAD</span><span>Sesión: {profile.username || emailToUsername(session.user?.email)} ({roleLabel(profile.role)})</span></footer>
     </div>
   );
 }
