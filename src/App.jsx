@@ -14,12 +14,14 @@ import {
   sumBy,
   groupSum,
 } from './utils/logic.js';
-import { supabase, usernameToEmail, emailToUsername, AUTH_EMAIL_DOMAIN } from './utils/supabase.js';
+import { supabase, usernameToEmail, emailToUsername, AUTH_EMAIL_DOMAIN, enforceSingleTabSession } from './utils/supabase.js';
+import { parseExcelFile, applyExcelImport } from './utils/excelImport.js';
+import { downloadReportPdf, formatPdfMoney } from './utils/pdf.js';
 
 function roleLabel(role) {
   if (role === 'admin') return 'Administrador';
   if (role === 'puntoventa') return 'Punto de venta';
-  if (role === 'puerta') return 'Control Puerta';
+  if (role === 'puerta') return 'Control de puerta';
   return role || '';
 }
 
@@ -85,6 +87,11 @@ export default function App() {
   const [posQ, setPosQ] = useState('');
   const [posFilter, setPosFilter] = useState('todos');
   const [savingMsg, setSavingMsg] = useState('');
+  const [importPreview, setImportPreview] = useState(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importMsg, setImportMsg] = useState('');
+  const [importError, setImportError] = useState('');
+  const [replaceMissing, setReplaceMissing] = useState(false);
 
   async function loadProfile(userId) {
     const { data, error } = await supabase.from('profiles').select('*').eq('id', userId).maybeSingle();
@@ -148,6 +155,7 @@ export default function App() {
     let mounted = true;
     (async () => {
       try {
+        await enforceSingleTabSession();
         const { data } = await supabase.auth.getSession();
         if (!mounted) return;
         const sess = data.session || null;
@@ -481,13 +489,13 @@ export default function App() {
   function exportBaseCSV() {
     const headers = ['Folio','Localidad','Precio unitario','Token QR','Punto de venta / lote','Estado de venta','Estado de acceso','Hora de escaneo','Dispositivo / puerta'];
     const rows = tickets.map(t => ({ 'Folio': t.folio, 'Localidad': t.localidad, 'Precio unitario': t.precio_unitario, 'Token QR': t.token_qr, 'Punto de venta / lote': t.lote_punto_venta, 'Estado de venta': t.estado_venta, 'Estado de acceso': t.estado_acceso, 'Hora de escaneo': t.hora_escaneo || '', 'Dispositivo / puerta': t.dispositivo_puerta || '' }));
-    download('Base_Maestra.csv', toCSV(rows, headers), 'text/csv;charset=utf-8;');
+    download('base-maestra.csv', toCSV(rows, headers), 'text/csv;charset=utf-8;');
   }
   function exportResumenCSV() {
     const headers = ['Punto de venta / promotor','Cantidad asignada','Rango calculado','Talonarios (x50)','Boletos en base','Vendidos','Pendientes / bodega','Anulados','Monto vendido ($)','Valor asignado ($)'];
     const rows = pointStats.map(p => ({ 'Punto de venta / promotor': p.nombre, 'Cantidad asignada': p.cantidad_asignada, 'Rango calculado': p.rango, 'Talonarios (x50)': p.talonarios, 'Boletos en base': p.boletosEnBase, 'Vendidos': p.vendidos, 'Pendientes / bodega': p.pendientesBodega, 'Anulados': p.anulados, 'Monto vendido ($)': p.montoVendido, 'Valor asignado ($)': p.valorAsignado }));
     rows.push({ 'Punto de venta / promotor': 'Total asignado manual', 'Cantidad asignada': total, 'Rango calculado': totalOk ? 'OK (4,000)' : `REVISAR: ${(4000-total)} dif.`, 'Talonarios (x50)': pointStats.reduce((s,p)=>s+p.talonarios,0), 'Boletos en base': pointStats.reduce((s,p)=>s+p.boletosEnBase,0), 'Vendidos': pointStats.reduce((s,p)=>s+p.vendidos,0), 'Pendientes / bodega': pointStats.reduce((s,p)=>s+p.pendientesBodega,0), 'Anulados': pointStats.reduce((s,p)=>s+p.anulados,0), 'Monto vendido ($)': pointStats.reduce((s,p)=>s+p.montoVendido,0), 'Valor asignado ($)': pointStats.reduce((s,p)=>s+p.valorAsignado,0) });
-    download('Resumen_Control.csv', toCSV(rows, headers), 'text/csv;charset=utf-8;');
+    download('resumen-de-control.csv', toCSV(rows, headers), 'text/csv;charset=utf-8;');
   }
   function exportMovimientosCSV(tipo) {
     const list = tipo === 'ingresos' ? (ingresos||[]) : (egresos||[]);
@@ -508,7 +516,186 @@ export default function App() {
     for (const row of rows) lines.push(headers.map(h => esc(row[h])).join(','));
     return lines.join('\n');
   }
-  function printReport() { window.print(); }
+  function pdfMeta() {
+    return [
+      `Generado: ${nowLocalISO()}`,
+      `Localidad: ${config.localidad} | Precio del boleto: ${formatPdfMoney(config.precio)}`,
+      `Usuario: ${profile?.name || profile?.username || ''} (${roleLabel(profile?.role)})`,
+    ];
+  }
+
+  function pdfResumen() {
+    const columns = ['Punto de venta', 'Cantidad', 'Rango', 'Talonarios', 'En base', 'Vendidos', 'Pendientes', 'Anulados', 'Monto', 'Valor'];
+    const rows = pointStats.map((p) => [
+      p.nombre,
+      p.cantidad_asignada,
+      p.rango,
+      p.talonarios,
+      p.boletosEnBase,
+      p.vendidos,
+      p.pendientesBodega,
+      p.anulados,
+      formatPdfMoney(p.montoVendido),
+      formatPdfMoney(p.valorAsignado),
+    ]);
+    downloadReportPdf({
+      title: 'Resumen de control',
+      subtitle: config.subtitulo || config.titulo,
+      meta: pdfMeta(),
+      kpis: [
+        { label: 'Total asignado', value: total },
+        { label: 'Total vendido', value: pointStats.reduce((s, p) => s + p.vendidos, 0) },
+        { label: 'Recaudación', value: formatPdfMoney(summary.recaudacionReal), tone: 'good' },
+      ],
+      tables: [
+        { title: 'Puntos de venta y promotores', columns, rows },
+        {
+          title: 'Resumen general',
+          columns: ['Concepto', 'Valor'],
+          rows: [
+            ['Total emitidos', summary.totalEmitidos],
+            ['En bodega', summary.enBodega],
+            ['Asignados', summary.asignados],
+            ['Vendidos', summary.vendidos],
+            ['Anulados', summary.anulados],
+            ['Ingresados', summary.ingresados],
+            ['Pendientes de ingreso', summary.pendientesIngreso],
+            ['Recaudación real', formatPdfMoney(summary.recaudacionReal)],
+            ['Aforo potencial', formatPdfMoney(summary.aforoPotencial)],
+          ],
+        },
+      ],
+      filename: 'resumen-de-control.pdf',
+    });
+  }
+
+  function pdfBase() {
+    const source = filteredTickets;
+    const rows = source.slice(0, 5000).map((t) => [
+      t.folio,
+      t.localidad,
+      formatPdfMoney(t.precio_unitario),
+      t.token_qr,
+      t.lote_punto_venta,
+      t.estado_venta,
+      t.estado_acceso,
+      t.hora_escaneo || '-',
+      t.dispositivo_puerta || '-',
+    ]);
+    downloadReportPdf({
+      title: 'Base maestra',
+      subtitle: `${source.length} boletos en la selección actual`,
+      meta: pdfMeta(),
+      tables: [
+        {
+          title: source.length > 5000 ? 'Primeros 5.000 registros de la selección' : 'Detalle de boletos',
+          columns: ['Folio', 'Localidad', 'Precio', 'Token QR', 'Punto / lote', 'Estado venta', 'Estado acceso', 'Hora escaneo', 'Dispositivo'],
+          rows,
+          columnStyles: { 3: { cellWidth: 95 } },
+        },
+      ],
+      filename: 'base-maestra.pdf',
+    });
+  }
+
+  function pdfMovimientos(tipo) {
+    const list = tipo === 'ingresos' ? ingresos : egresos;
+    const total = tipo === 'ingresos' ? totalIngresosManuales : totalEgresos;
+    const rows = list.map((r) => [r.fecha || '-', r.concepto || '-', r.categoria || '-', r.metodo || '-', r.referencia || '-', formatPdfMoney(r.monto), r.nota || '-']);
+    downloadReportPdf({
+      title: tipo === 'ingresos' ? 'Ingresos manuales' : 'Egresos',
+      subtitle: `${list.length} registros`,
+      meta: pdfMeta(),
+      kpis: [{ label: tipo === 'ingresos' ? 'Total ingresos manuales' : 'Total egresos', value: formatPdfMoney(total), tone: tipo === 'ingresos' ? 'good' : 'bad' }],
+      tables: [{ columns: ['Fecha', 'Concepto', 'Categoría', 'Método', 'Referencia', 'Monto', 'Nota'], rows }],
+      filename: `${tipo}.pdf`,
+    });
+  }
+
+  function pdfCatalogo() {
+    downloadReportPdf({
+      title: 'Catálogo de puntos de venta',
+      subtitle: 'Generado desde Resumen de control',
+      meta: pdfMeta(),
+      tables: [{ columns: ['#', 'Punto de venta / promotor'], rows: catalogo.map((name, i) => [i + 1, name]) }],
+      filename: 'catalogo-de-puntos-de-venta.pdf',
+    });
+  }
+
+  function pdfFlujo() {
+    downloadReportPdf({
+      title: 'Flujo de caja',
+      subtitle: 'Reporte financiero del evento',
+      meta: pdfMeta(),
+      kpis: [
+        { label: 'Total ingresos', value: formatPdfMoney(totalIngresos), tone: 'good' },
+        { label: 'Total egresos', value: formatPdfMoney(totalEgresos), tone: 'bad' },
+        { label: 'Saldo final', value: formatPdfMoney(saldoCaja), tone: saldoCaja >= 0 ? 'good' : 'bad' },
+      ],
+      tables: [
+        {
+          title: 'Detalle de ingresos',
+          columns: ['Concepto', 'Monto'],
+          rows: [
+            [`Venta de boletos (${summary.vendidos} vendidos x ${formatPdfMoney(config.precio)})`, formatPdfMoney(ingresoBoletos)],
+            ...ingresos.map((r) => [`${r.fecha ? `[${r.fecha}] ` : ''}${r.concepto || '(Sin concepto)'}${r.categoria ? ` — ${r.categoria}` : ''}`, formatPdfMoney(r.monto)]),
+            ['Total ingresos', formatPdfMoney(totalIngresos)],
+          ],
+        },
+        {
+          title: 'Detalle de egresos',
+          columns: ['Concepto', 'Monto'],
+          rows: [
+            ...egresos.map((r) => [`${r.fecha ? `[${r.fecha}] ` : ''}${r.concepto || '(Sin concepto)'}${r.categoria ? ` — ${r.categoria}` : ''}`, formatPdfMoney(r.monto)]),
+            ...(egresos.length ? [] : [['Sin egresos registrados', '0.00']]),
+            ['Total egresos', formatPdfMoney(totalEgresos)],
+          ],
+        },
+      ],
+      filename: 'flujo-de-caja.pdf',
+    });
+  }
+
+  async function handleExcelFileChange(e) {
+    const file = e.target.files?.[0];
+    setImportPreview(null);
+    setImportError('');
+    setImportMsg('');
+    if (!file) return;
+    try {
+      setImportBusy(true);
+      const parsed = await parseExcelFile(file);
+      setImportPreview(parsed);
+      setImportMsg(`Archivo listo: ${parsed.stats.puntos} puntos y ${parsed.stats.boletos} boletos.`);
+    } catch (err) {
+      setImportError(err.message || 'No se pudo leer el archivo de Excel.');
+    } finally {
+      setImportBusy(false);
+      e.target.value = '';
+    }
+  }
+
+  async function handleApplyExcelImport() {
+    if (!importPreview) return;
+    const extra = replaceMissing ? '\nSe eliminarán los boletos que no aparezcan en el archivo.' : '';
+    if (!confirm(`Se actualizarán ${importPreview.stats.boletos} boletos y ${importPreview.stats.puntos} puntos de venta en Supabase.${extra}\n\n¿Continuar?`)) return;
+    try {
+      setImportBusy(true);
+      setImportError('');
+      setImportMsg('');
+      await applyExcelImport(importPreview, {
+        replaceMissing,
+        onProgress: (msg) => setImportMsg(msg),
+      });
+      await loadAll(profile.role);
+      setImportMsg(`Importación completada: ${importPreview.stats.boletos} boletos actualizados.`);
+      setImportPreview(null);
+    } catch (err) {
+      setImportError(err.message || 'No se pudo aplicar la importación.');
+    } finally {
+      setImportBusy(false);
+    }
+  }
 
   // Admin: create auth user (username/password) and profile
   async function createUserAccount(form) {
@@ -545,7 +732,7 @@ export default function App() {
   const isAdmin = profile?.role === 'admin';
   const isPOS = profile?.role === 'puntoventa';
   const isPuerta = profile?.role === 'puerta';
-  const allowedTabs = isAdmin ? ['resumen','base','catalogo','ingresos','egresos','flujo','usuarios'] : isPOS ? ['pos'] : ['acceso'];
+  const allowedTabs = isAdmin ? ['resumen','base','catalogo','ingresos','egresos','flujo','importar','usuarios'] : isPOS ? ['pos'] : ['acceso'];
   const safeTab = allowedTabs.includes(tab) ? tab : allowedTabs[0];
 
   if (booting) {
@@ -576,6 +763,7 @@ export default function App() {
           <div className="login-hint">
             <div><strong>Acceso multi-dispositivo</strong></div>
             <div className="login-note">Usa el usuario y contraseña asignados por el administrador.</div>
+            <div>La sesión queda activa solo en esta pestaña. Si abres el enlace en otra pestaña o navegador, deberás iniciar sesión de nuevo.</div>
           </div>
         </div>
       </div>
@@ -613,6 +801,7 @@ export default function App() {
         {isAdmin && <button className={activeTab==='ingresos'?'tab active':'tab'} onClick={()=>setTab('ingresos')}>Ingresos</button>}
         {isAdmin && <button className={activeTab==='egresos'?'tab active':'tab'} onClick={()=>setTab('egresos')}>Egresos</button>}
         {isAdmin && <button className={activeTab==='flujo'?'tab active':'tab'} onClick={()=>setTab('flujo')}>Flujo de caja</button>}
+        {isAdmin && <button className={activeTab==='importar'?'tab active':'tab'} onClick={()=>setTab('importar')}>Importar Excel</button>}
         {isAdmin && <button className={activeTab==='usuarios'?'tab active':'tab'} onClick={()=>setTab('usuarios')}>Usuarios</button>}
         {isPOS && <button className={activeTab==='pos'?'tab active':'tab'} onClick={()=>setTab('pos')}>Mi punto de venta</button>}
         {isPuerta && <button className={activeTab==='acceso'?'tab active':'tab'} onClick={()=>setTab('acceso')}>Control de acceso</button>}
@@ -628,7 +817,8 @@ export default function App() {
               </div>
               <div className="panel-actions">
                 <button className="btn" onClick={addPoint}>+ Agregar punto</button>
-                <button className="btn btn-secondary" onClick={exportResumenCSV}>Exportar Resumen CSV</button>
+                <button className="btn btn-secondary" onClick={exportResumenCSV}>Descargar CSV</button>
+                <button className="btn btn-secondary" onClick={pdfResumen}>Descargar PDF</button>
               </div>
             </div>
 
@@ -726,7 +916,7 @@ export default function App() {
                   <tr><td>Total Emitidos</td><td className="num">{summary.totalEmitidos}</td></tr>
                   <tr><td>En Bodega (sin asignar)</td><td className="num">{summary.enBodega}</td></tr>
                   <tr><td>Asignados a Puntos</td><td className="num">{summary.asignados}</td></tr>
-                  <tr className="row-highlight"><td>Vendidos (según Base_Maestra)</td><td className="num strong">{summary.vendidos}</td></tr>
+                  <tr className="row-highlight"><td>Vendidos (según base maestra)</td><td className="num strong">{summary.vendidos}</td></tr>
                   <tr><td>Anulados</td><td className="num">{summary.anulados}</td></tr>
                   <tr><td>Ingresados al Concierto</td><td className="num">{summary.ingresados}</td></tr>
                   <tr><td>Pendientes de Ingreso (vendidos)</td><td className="num">{summary.pendientesIngreso}</td></tr>
@@ -745,13 +935,16 @@ export default function App() {
           <section className="panel">
             <div className="panel-header row-between">
               <h2>Base maestra (4.000 boletos)</h2>
-              <div className="panel-actions"><button className="btn btn-secondary" onClick={exportBaseCSV}>Exportar Base CSV</button></div>
+              <div className="panel-actions">
+                <button className="btn btn-secondary" onClick={exportBaseCSV}>Descargar CSV</button>
+                <button className="btn btn-secondary" onClick={pdfBase}>Descargar PDF</button>
+              </div>
             </div>
             <div className="scan-box"><div className="scan-row">
               <label className="scan-label">Control rápido (puerta): busca folio o token QR y marca como ingresado</label>
               <div className="scan-controls">
                 <input className="cell-input scan-input" placeholder="Ejemplo: GEN-0001 o D597-4139-D" value={scanQ} onChange={e=>setScanQ(e.target.value)} onKeyDown={e=>{ if(e.key==='Enter') handleScanMark(); }} />
-                <button className="btn" onClick={handleScanMark}>Marcar Ingresado</button>
+                <button className="btn" onClick={handleScanMark}>Marcar ingresado</button>
               </div>
               {scanMsg && <div className={`scan-msg ${scanMsg.type}`}>{scanMsg.text}</div>}
             </div></div>
@@ -779,13 +972,13 @@ export default function App() {
       )}
 
       {isAdmin && activeTab === 'catalogo' && (
-        <main className="content"><section className="panel"><div className="panel-header"><h2>Catálogo de puntos de venta (vinculado a Resumen de control)</h2></div><div className="table-wrap"><table className="table catalog-table"><thead><tr><th>#</th><th>Puntos de venta y promotores (vinculado a Resumen de control)</th></tr></thead><tbody>{catalogo.map((name, i) => (<tr key={i}><td className="num muted">{i+1}</td><td>{name}</td></tr>))}</tbody></table></div><p className="note">Este catálogo se genera automáticamente desde Resumen de control.</p></section></main>
+        <main className="content"><section className="panel"><div className="panel-header row-between"><h2>Catálogo de puntos de venta (vinculado a Resumen de control)</h2><div className="panel-actions"><button className="btn btn-secondary" onClick={pdfCatalogo}>Descargar PDF</button></div></div><div className="table-wrap"><table className="table catalog-table"><thead><tr><th>#</th><th>Puntos de venta y promotores (vinculado a Resumen de control)</th></tr></thead><tbody>{catalogo.map((name, i) => (<tr key={i}><td className="num muted">{i+1}</td><td>{name}</td></tr>))}</tbody></table></div><p className="note">Este catálogo se genera automáticamente desde Resumen de control.</p></section></main>
       )}
 
       {isAdmin && activeTab === 'ingresos' && (
-        <main className="content"><section className="panel"><div className="panel-header row-between"><h2>Ingresos (manuales)</h2><div className="panel-actions"><button className="btn" onClick={addIngreso}>+ Agregar ingreso</button><button className="btn btn-secondary" onClick={()=>exportMovimientosCSV('ingresos')}>Exportar CSV</button></div></div>
+        <main className="content"><section className="panel"><div className="panel-header row-between"><h2>Ingresos (manuales)</h2><div className="panel-actions"><button className="btn" onClick={addIngreso}>+ Agregar ingreso</button><button className="btn btn-secondary" onClick={()=>exportMovimientosCSV('ingresos')}>Descargar CSV</button><button className="btn btn-secondary" onClick={()=>pdfMovimientos('ingresos')}>Descargar PDF</button></div></div>
           <div className="table-wrap"><table className="table"><thead><tr><th>Fecha</th><th>Concepto</th><th>Categoría</th><th>Método</th><th>Referencia</th><th>Monto ($)</th><th>Nota</th><th>Acción</th></tr></thead><tbody>
-            {(ingresos||[]).length === 0 && (<tr><td colSpan="8" className="muted center" style={{padding:'18px'}}>No hay ingresos manuales registrados. La venta de boletos se calcula automáticamente en Flujo_Caja.</td></tr>)}
+            {(ingresos||[]).length === 0 && (<tr><td colSpan="8" className="muted center" style={{padding:'18px'}}>No hay ingresos manuales registrados. La venta de boletos se calcula automáticamente en el flujo de caja.</td></tr>)}
             {(ingresos||[]).map(r => (<tr key={r.id}><td><input className="cell-input" type="date" value={r.fecha||''} onChange={e=>updateIngreso(r.id,'fecha',e.target.value)} /></td><td><input className="cell-input" value={r.concepto||''} onChange={e=>updateIngreso(r.id,'concepto',e.target.value)} onBlur={()=>{}} /></td><td><select className="cell-input" value={r.categoria||''} onChange={e=>updateIngreso(r.id,'categoria',e.target.value)}><option>Venta de boletos (manual)</option><option>Patrocinio</option><option>Donación</option><option>Otros ingresos</option></select></td><td><select className="cell-input" value={r.metodo||''} onChange={e=>updateIngreso(r.id,'metodo',e.target.value)}><option>Efectivo</option><option>Transferencia</option><option>Tarjeta</option><option>Otro</option></select></td><td><input className="cell-input" value={r.referencia||''} onChange={e=>updateIngreso(r.id,'referencia',e.target.value)} /></td><td><input className="cell-input num-input" type="number" step="0.01" value={r.monto} onChange={e=>updateIngreso(r.id,'monto',e.target.value)} /></td><td><input className="cell-input" value={r.nota||''} onChange={e=>updateIngreso(r.id,'nota',e.target.value)} /></td><td className="center"><button className="btn-link danger" onClick={()=>removeIngreso(r.id)}>Eliminar</button></td></tr>))}
           </tbody><tfoot><tr className="total-row"><td colSpan="5" className="label-cell">Total ingresos manuales</td><td className="num strong money">${formatMoney(totalIngresosManuales)}</td><td colSpan="2"></td></tr></tfoot></table></div>
           <p className="note">Nota: La recaudación por venta de boletos se calcula automáticamente desde la Base maestra (Vendidos x Precio).</p>
@@ -793,7 +986,7 @@ export default function App() {
       )}
 
       {isAdmin && activeTab === 'egresos' && (
-        <main className="content"><section className="panel"><div className="panel-header row-between"><h2>Egresos / Gastos</h2><div className="panel-actions"><button className="btn" onClick={addEgreso}>+ Agregar egreso</button><button className="btn btn-secondary" onClick={()=>exportMovimientosCSV('egresos')}>Exportar CSV</button></div></div>
+        <main className="content"><section className="panel"><div className="panel-header row-between"><h2>Egresos / Gastos</h2><div className="panel-actions"><button className="btn" onClick={addEgreso}>+ Agregar egreso</button><button className="btn btn-secondary" onClick={()=>exportMovimientosCSV('egresos')}>Descargar CSV</button><button className="btn btn-secondary" onClick={()=>pdfMovimientos('egresos')}>Descargar PDF</button></div></div>
           <div className="table-wrap"><table className="table"><thead><tr><th>Fecha</th><th>Concepto</th><th>Categoría</th><th>Método</th><th>Referencia</th><th>Monto ($)</th><th>Nota</th><th>Acción</th></tr></thead><tbody>
             {(egresos||[]).length === 0 && (<tr><td colSpan="8" className="muted center" style={{padding:'18px'}}>No hay egresos registrados.</td></tr>)}
             {(egresos||[]).map(r => (<tr key={r.id}><td><input className="cell-input" type="date" value={r.fecha||''} onChange={e=>updateEgreso(r.id,'fecha',e.target.value)} /></td><td><input className="cell-input" value={r.concepto||''} onChange={e=>updateEgreso(r.id,'concepto',e.target.value)} /></td><td><select className="cell-input" value={r.categoria||''} onChange={e=>updateEgreso(r.id,'categoria',e.target.value)}><option>Operativo</option><option>Sonido / Producción</option><option>Publicidad</option><option>Logística</option><option>Transporte</option><option>Alimentación</option><option>Permisos</option><option>Otros gastos</option></select></td><td><select className="cell-input" value={r.metodo||''} onChange={e=>updateEgreso(r.id,'metodo',e.target.value)}><option>Efectivo</option><option>Transferencia</option><option>Tarjeta</option><option>Otro</option></select></td><td><input className="cell-input" value={r.referencia||''} onChange={e=>updateEgreso(r.id,'referencia',e.target.value)} /></td><td><input className="cell-input num-input" type="number" step="0.01" value={r.monto} onChange={e=>updateEgreso(r.id,'monto',e.target.value)} /></td><td><input className="cell-input" value={r.nota||''} onChange={e=>updateEgreso(r.id,'nota',e.target.value)} /></td><td className="center"><button className="btn-link danger" onClick={()=>removeEgreso(r.id)}>Eliminar</button></td></tr>))}
@@ -803,15 +996,84 @@ export default function App() {
 
       {isAdmin && activeTab === 'flujo' && (
         <main className="content"><section className="panel report-panel" id="print-area">
-          <div className="panel-header row-between"><div><h2>Flujo de Caja - Reporte</h2><div className="muted" style={{marginTop:4,fontSize:12}}>Generado: {nowLocalISO()} | Localidad: {config.localidad} | Precio boleto: ${formatMoney(config.precio)}</div></div><div className="panel-actions no-print"><button className="btn" onClick={printReport}>Exportar / Imprimir PDF</button></div></div>
-          <div className="kpi-grid"><div className="kpi kpi-in"><div className="kpi-label">Total Ingresos</div><div className="kpi-value">${formatMoney(totalIngresos)}</div></div><div className="kpi kpi-out"><div className="kpi-label">Total Egresos</div><div className="kpi-value">${formatMoney(totalEgresos)}</div></div><div className={"kpi " + (saldoCaja >= 0 ? 'kpi-ok' : 'kpi-bad')}><div className="kpi-label">Saldo / Balance</div><div className="kpi-value">${formatMoney(saldoCaja)}</div></div></div>
+          <div className="panel-header row-between"><div><h2>Flujo de caja - reporte</h2><div className="muted" style={{marginTop:4,fontSize:12}}>Generado: {nowLocalISO()} | Localidad: {config.localidad} | Precio boleto: ${formatMoney(config.precio)}</div></div><div className="panel-actions no-print"><button className="btn" onClick={pdfFlujo}>Descargar PDF</button></div></div>
+          <div className="kpi-grid"><div className="kpi kpi-in"><div className="kpi-label">Total ingresos</div><div className="kpi-value">${formatMoney(totalIngresos)}</div></div><div className="kpi kpi-out"><div className="kpi-label">Total egresos</div><div className="kpi-value">${formatMoney(totalEgresos)}</div></div><div className={"kpi " + (saldoCaja >= 0 ? 'kpi-ok' : 'kpi-bad')}><div className="kpi-label">Saldo final de caja</div><div className="kpi-value">${formatMoney(saldoCaja)}</div></div></div>
           <div className="report-grid">
             <div className="report-block"><h3 className="report-subtitle">Detalle de Ingresos</h3><table className="table report-table"><thead><tr><th>Concepto</th><th className="num">Monto ($)</th></tr></thead><tbody><tr><td>Venta de boletos (automático: {summary.vendidos} vendidos x ${formatMoney(config.precio)})</td><td className="num money">${formatMoney(ingresoBoletos)}</td></tr>{(ingresos||[]).map(r => (<tr key={r.id}><td>{r.fecha ? `[${r.fecha}] ` : ''}{r.concepto || '(Sin concepto)'}{r.categoria ? `  —  ${r.categoria}` : ''}{r.referencia ? ` (${r.referencia})` : ''}</td><td className="num money">${formatMoney(r.monto)}</td></tr>))}</tbody><tfoot><tr className="total-row"><td className="label-cell">Total ingresos</td><td className="num strong money">${formatMoney(totalIngresos)}</td></tr></tfoot></table></div>
             <div className="report-block"><h3 className="report-subtitle">Detalle de Egresos</h3><table className="table report-table"><thead><tr><th>Concepto</th><th className="num">Monto ($)</th></tr></thead><tbody>{(egresos||[]).length === 0 && <tr><td colSpan="2" className="muted center">Sin egresos registrados</td></tr>}{(egresos||[]).map(r => (<tr key={r.id}><td>{r.fecha ? `[${r.fecha}] ` : ''}{r.concepto || '(Sin concepto)'}{r.categoria ? `  —  ${r.categoria}` : ''}{r.referencia ? ` (${r.referencia})` : ''}</td><td className="num money">${formatMoney(r.monto)}</td></tr>))}</tbody><tfoot><tr className="total-row"><td className="label-cell">Total egresos</td><td className="num strong money">${formatMoney(totalEgresos)}</td></tr></tfoot></table></div>
           </div>
           <div className="balance-box"><div className="balance-row"><span>Total ingresos</span><span className="money">${formatMoney(totalIngresos)}</span></div><div className="balance-row"><span>Total egresos</span><span className="money">- ${formatMoney(totalEgresos)}</span></div><div className={"balance-row balance-final " + (saldoCaja >= 0 ? 'pos' : 'neg')}><span>Saldo final de caja</span><span className="money">${formatMoney(saldoCaja)}</span></div></div>
-          <p className="note no-print">Para exportar en PDF: haz clic en "Exportar / Imprimir PDF" y en la ventana de impresión elige "Guardar como PDF".</p>
+          <p className="note no-print">El reporte en PDF se genera y se descarga automáticamente al hacer clic en "Descargar PDF".</p>
         </section></main>
+      )}
+
+      {isAdmin && activeTab === 'importar' && (
+        <main className="content">
+          <section className="panel import-panel">
+            <div className="panel-header">
+              <div>
+                <h2>Importar Excel</h2>
+                <p className="panel-sub">Actualiza puntos de venta, boletos y parámetros desde tu archivo vigente. Los cambios se sincronizan en todos los dispositivos.</p>
+              </div>
+            </div>
+
+            <div className="import-body">
+              <div className={`import-drop ${importBusy ? 'is-busy' : ''}`}>
+                <div className="import-icon" aria-hidden="true">XLS</div>
+                <div>
+                  <label className="btn" htmlFor="excel-file-input">
+                    {importBusy ? 'Leyendo archivo...' : 'Seleccionar archivo de Excel'}
+                  </label>
+                  <input
+                    id="excel-file-input"
+                    className="visually-hidden"
+                    type="file"
+                    accept=".xlsx,.xls,.xlsm"
+                    onChange={handleExcelFileChange}
+                    disabled={importBusy}
+                  />
+                  <p className="muted import-help">Selecciona un libro con las hojas Resumen de control y Base maestra.</p>
+                </div>
+              </div>
+
+              {importPreview && (
+                <div className="import-preview">
+                  <h3>Vista previa: {importPreview.fileName}</h3>
+                  <div className="import-stats">
+                    <div className="import-stat"><span>Puntos</span><strong>{importPreview.stats.puntos}</strong></div>
+                    <div className="import-stat"><span>Boletos</span><strong>{importPreview.stats.boletos}</strong></div>
+                    <div className="import-stat"><span>Vendidos</span><strong>{importPreview.stats.vendidos}</strong></div>
+                    <div className="import-stat"><span>Anulados</span><strong>{importPreview.stats.anulados}</strong></div>
+                    <div className="import-stat"><span>Ingresados</span><strong>{importPreview.stats.ingresados}</strong></div>
+                  </div>
+                  {importPreview.warnings?.length > 0 && (
+                    <div className="import-warnings">
+                      <strong>Observaciones ({importPreview.warnings.length})</strong>
+                      <ul>
+                        {importPreview.warnings.slice(0, 8).map((w, i) => <li key={i}>{w}</li>)}
+                        {importPreview.warnings.length > 8 && <li>Y {importPreview.warnings.length - 8} observaciones más.</li>}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="import-actions">
+                    <label className="import-check">
+                      <input type="checkbox" checked={replaceMissing} onChange={e=>setReplaceMissing(e.target.checked)} />
+                      <span>Eliminar boletos que no aparezcan en el archivo</span>
+                    </label>
+                    <button className="btn" onClick={handleApplyExcelImport} disabled={importBusy}>
+                      {importBusy ? 'Actualizando...' : 'Aplicar actualización'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {importMsg && <div className="import-msg ok">{importMsg}</div>}
+              {importError && <div className="import-msg error">{importError}</div>}
+            </div>
+
+            <p className="note">El archivo original no se modifica. Solo se actualiza la información en la base de datos; los usuarios, roles y contraseñas se conservan.</p>
+          </section>
+        </main>
       )}
 
       {isAdmin && activeTab === 'usuarios' && (
@@ -836,7 +1098,7 @@ export default function App() {
                         <select className="cell-input" value={u.role || 'puntoventa'} onChange={e=>updateProfileRow(u.id,{role:e.target.value, point_name: e.target.value==='puntoventa'? (u.point_name||'') : null})}>
                           <option value="admin">Administrador</option>
                           <option value="puntoventa">Punto de venta</option>
-                          <option value="puerta">Control Puerta</option>
+                          <option value="puerta">Control de puerta</option>
                         </select>
                       </td>
                       <td>
@@ -864,7 +1126,7 @@ export default function App() {
           <section className="panel">
             <div className="panel-header row-between">
               <div>
-                <h2>Mi Punto de venta: {profile.point_name || '(sin punto asignado)'}</h2>
+                <h2>Mi punto de venta: {profile.point_name || '(sin punto asignado)'}</h2>
                 <p className="panel-sub">Solo puedes ver tus boletos y marcarlos como <strong>Vendido</strong> cuando se vendan.</p>
               </div>
             </div>
@@ -892,7 +1154,7 @@ export default function App() {
                       <td className="num money">${formatMoney(t.precio_unitario)}</td>
                       <td className="mono">{t.token_qr}</td>
                       <td><span className={`pill pill-${(t.estado_venta||'').toLowerCase()}`}>{t.estado_venta}</span></td>
-                      <td>{(t.estado_venta === 'Asignado' || t.estado_venta === 'En_Bodega') ? (<button className="btn btn-sold" onClick={()=>markSoldByPOS(t.folio)}>Marcar vendido</button>) : t.estado_venta === 'Vendido' ? (<span className="muted">Vendido“</span>) : (<span className="muted">Anulado</span>)}</td>
+                      <td>{(t.estado_venta === 'Asignado' || t.estado_venta === 'En_Bodega') ? (<button className="btn btn-sold" onClick={()=>markSoldByPOS(t.folio)}>Marcar vendido</button>) : t.estado_venta === 'Vendido' ? (<span className="muted">Vendido</span>) : (<span className="muted">Anulado</span>)}</td>
                     </tr>
                   ))}
                   {filteredMyTickets.length === 0 && (<tr><td colSpan="6" className="muted center" style={{padding:'18px'}}>No hay boletos para mostrar.</td></tr>)}
@@ -909,10 +1171,10 @@ export default function App() {
           <section className="panel">
             <div className="panel-header row-between"><h2>Control de acceso (puerta)</h2><div className="panel-actions"><span className="muted">Ingresados: {summary.ingresados} / Vendidos: {summary.vendidos}</span></div></div>
             <div className="scan-box"><div className="scan-row">
-              <label className="scan-label">Busca folio o token QR y marcar ingresado</label>
+              <label className="scan-label">Busca folio o token QR y marca como ingresado</label>
               <div className="scan-controls">
                 <input className="cell-input scan-input" placeholder="Ejemplo: GEN-0001 o D597-4139-D" value={scanQ} onChange={e=>setScanQ(e.target.value)} onKeyDown={e=>{ if(e.key==='Enter') handleScanMark(); }} />
-                <button className="btn" onClick={handleScanMark}>Marcar Ingresado</button>
+                <button className="btn" onClick={handleScanMark}>Marcar ingresado</button>
               </div>
               {scanMsg && <div className={`scan-msg ${scanMsg.type}`}>{scanMsg.text}</div>}
             </div></div>
@@ -960,7 +1222,7 @@ function NewUserForm({ points, onCreate }) {
         <label className="config-field"><span>Usuario</span><input className="cell-input" value={form.username} onChange={e=>setForm(f=>({...f,username:e.target.value}))} placeholder="ej: pv1" /></label>
         <label className="config-field"><span>Contraseña</span><input className="cell-input" type="text" value={form.password} onChange={e=>setForm(f=>({...f,password:e.target.value}))} placeholder="mínimo 6 caracteres" /></label>
         <label className="config-field"><span>Nombre</span><input className="cell-input" value={form.name} onChange={e=>setForm(f=>({...f,name:e.target.value}))} placeholder="Nombre visible" /></label>
-        <label className="config-field"><span>Rol</span><select className="cell-input" value={form.role} onChange={e=>setForm(f=>({...f,role:e.target.value}))}><option value="admin">Administrador</option><option value="puntoventa">Punto de venta</option><option value="puerta">Control Puerta</option></select></label>
+        <label className="config-field"><span>Rol</span><select className="cell-input" value={form.role} onChange={e=>setForm(f=>({...f,role:e.target.value}))}><option value="admin">Administrador</option><option value="puntoventa">Punto de venta</option><option value="puerta">Control de puerta</option></select></label>
         <label className="config-field"><span>Punto (si aplica)</span><select className="cell-input" value={form.point_name} onChange={e=>setForm(f=>({...f,point_name:e.target.value}))} disabled={form.role!=='puntoventa'}><option value="">(sin asignar)</option>{points.filter(p=>!p.es_bodega).map(p => <option key={p.id} value={p.nombre}>{p.nombre}</option>)}</select></label>
         <div className="config-field" style={{alignSelf:'end'}}><button className="btn" type="submit" disabled={busy}>{busy ? 'Creando...' : 'Crear usuario'}</button></div>
       </div>
